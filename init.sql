@@ -1,5 +1,13 @@
 -- Create the database that VerneMQ will use
 CREATE DATABASE IF NOT EXISTS vernemq_db;
+
+-- Create the vernmq_user for the API to create manage users 
+CREATE USER IF NOT EXISTS 'vernmq_user'@'%' IDENTIFIED BY 'vernmq_password';
+CREATE USER IF NOT EXISTS 'vernmq_user'@'localhost' IDENTIFIED BY 'vernmq_password';
+GRANT ALL PRIVILEGES ON vernemq_db.* TO 'vernmq_user'@'%';
+GRANT ALL PRIVILEGES ON vernemq_db.* TO 'vernmq_user'@'localhost';
+FLUSH PRIVILEGES;
+
 USE vernemq_db;
 
 -- Create the table for Access Control Lists (ACLs)

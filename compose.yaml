@@ -2,26 +2,29 @@ services:
   mysql:
     image: mysql:8.0
     command: --default-authentication-plugin=mysql_native_password
+    ports:
+      - "3307:3306"
     environment:
       - MYSQL_ROOT_PASSWORD=supersecret
       - MYSQL_DATABASE=vernemq_db
     volumes:
-      # Mount the init script to be run on first start
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:Z
-      # Persist database data
       - ./database:/var/lib/mysql:Z
     healthcheck:
-      # Test to see if the database is accepting connections
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p$$MYSQL_ROOT_PASSWORD"]
       interval: 5s
       timeout: 10s
       retries: 10
 
   vernemq:
-    build: .  # Build from local Dockerfile
+    build: .
     ports:
       - "1883:1883"
       - "8888:8888"
+      - "8883:8883"      # 🚀 MQTTS Port
+      - "8884:8884"      # 🚀 WSS Port
+    volumes:
+      - ./certs:/vernemq/etc/certs:ro,Z # 🚀 Mount certificates (read-only)
     depends_on:
       mysql:
         condition: service_healthy
