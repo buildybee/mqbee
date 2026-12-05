@@ -1,0 +1,21 @@
+{
+    auto_https off
+}
+
+https://{{BROKER_IP}} {
+    tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem
+
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+    }
+
+    @dashboard path / /api/* /static/*
+    handle @dashboard {
+        reverse_proxy 127.0.0.1:5000
+    }
+
+    handle {
+        respond 404
+    }
+}

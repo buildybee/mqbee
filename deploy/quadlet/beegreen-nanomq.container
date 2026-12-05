@@ -1,0 +1,23 @@
+[Unit]
+Description=BeeGreen NanoMQ broker
+Requires=beegreen-auth.service
+After=beegreen-auth.service
+
+[Container]
+Image=localhost/beegreen-nanomq:cloud
+Pull=never
+ContainerName=beegreen-nanomq
+Network=beegreen-public.network
+Network=beegreen-backend.network
+Environment=NANOMQ_ACL_MODE=http
+PublishPort=8883:8883
+PublishPort=8884:8884
+Volume=/opt/beegreen-mqtt/config/nanomq:/etc/nanomq/configs:ro,Z
+Volume=/opt/beegreen-mqtt/certs:/etc/nanomq/certs:ro,Z
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

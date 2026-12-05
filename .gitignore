@@ -1,1 +1,19 @@
-database/**
+/database/
+.env
+.env.*
+!.env.example
+/runtime/
+/secrets/
+/acme/
+/backups/
+/venv/
+__pycache__/
+
+# Private keys and generated signing files
+*.key
+key.pem
+*-key.pem
+*_key.pem
+*privkey*.pem
+*.csr
+*.srl

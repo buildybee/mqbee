@@ -1,17 +1,18 @@
 # BeeGreen app developer handoff
 
-This document describes the API and MQTT contract currently deployed at
-`185.187.170.228`. It covers user registration, device onboarding, and control
-of multiple devices. The API implementation is in [app.py](./app.py).
+This document describes the BeeGreen API and MQTT contract for user registration,
+device onboarding, and control of multiple devices. Replace `broker.example.com`
+in the examples with the hostname or IP of your deployment. The API
+implementation is in [app.py](./app.py).
 
 ## Addresses and credentials
 
 | Purpose | Address | Credential |
 | --- | --- | --- |
-| HTTPS API | `https://185.187.170.228/api` | JWT for protected routes |
-| Browser management dashboard | `https://185.187.170.228/` | User login |
-| MQTT over TLS/TCP | `185.187.170.228:8883` | MQTT username and password |
-| MQTT over WebSocket TLS | `wss://185.187.170.228:8884/mqtt` | MQTT username and password |
+| HTTPS API | `https://broker.example.com/api` | JWT for protected routes |
+| Browser management dashboard | `https://broker.example.com/` | User login |
+| MQTT over TLS/TCP | `broker.example.com:8883` | MQTT username and password |
+| MQTT over WebSocket TLS | `wss://broker.example.com:8884/mqtt` | MQTT username and password |
 
 The mobile app's **HTTP bearer token is not an MQTT password**. For MQTT, a
 human user connects with the same username and password used for app login. A
@@ -60,7 +61,7 @@ All request bodies below are JSON, and protected calls use
 `Authorization: Bearer <access_token>`.
 
 ```http
-POST https://185.187.170.228/api/auth/register
+POST https://broker.example.com/api/auth/register
 Content-Type: application/json
 
 {"username":"alice_01","password":"a-strong-password-at-least-12-chars"}
@@ -70,7 +71,7 @@ Success: HTTP `201` with
 `{"message":"User created successfully","username":"alice_01"}`.
 
 ```http
-POST https://185.187.170.228/api/auth/login
+POST https://broker.example.com/api/auth/login
 Content-Type: application/json
 
 {"username":"alice_01","password":"a-strong-password-at-least-12-chars"}
@@ -80,7 +81,7 @@ Success: HTTP `200` with
 `{"access_token":"<jwt>","username":"alice_01"}`.
 
 ```http
-POST https://185.187.170.228/api/devices/kitchen_sensor_01
+POST https://broker.example.com/api/devices/kitchen_sensor_01
 Authorization: Bearer <access_token>
 ```
 
@@ -101,14 +102,15 @@ First registration: HTTP `200`, `Cache-Control: no-store`, with a response like:
 Check `acl_ready` before treating registration as usable. A repeated call for
 the same device is idempotent and returns the same MQTT username with
 `"mqtt_password": null` and `"credentials_created": false`. The original
-password cannot be read again; rotate it if provisioning failed.
+password cannot be read again; rotate it if provisioning failed. Newly
+generated usernames and passwords are at most 31 ASCII characters each.
 
 Register `living_room_01` with another `POST /devices/living_room_01`. The
 user's `GET /devices` response then contains both IDs.
 
 ## Public API reference
 
-Paths in this table are relative to `https://185.187.170.228/api`.
+Paths in this table are relative to `https://broker.example.com/api`.
 
 | Method and path | Auth | Success | Use |
 | --- | --- | --- | --- |
@@ -145,18 +147,19 @@ GET /mqtt/topics
 ### Device credential rotation and deletion
 
 ```http
-POST https://185.187.170.228/api/devices/kitchen_sensor_01/credentials
+POST https://broker.example.com/api/devices/kitchen_sensor_01/credentials
 Authorization: Bearer <access_token>
 ```
 
-The response has `mqtt_username` (normally unchanged), a **new**
-`mqtt_password`, `device_id`, `topic_filter`, `acl_ready`, and `message`.
-Provision the new password on the device. The old password fails on a **new**
+The response has `mqtt_username`, a **new** `mqtt_password`, `device_id`,
+`topic_filter`, `acl_ready`, and `message`. Rotation replaces legacy MQTT
+usernames longer than 31 characters and keeps usernames that fit. Provision
+both returned credentials on the device. The old password fails on a **new**
 MQTT connection. An already connected client may remain connected until it
 reconnects; this endpoint does not forcibly disconnect it.
 
 ```http
-DELETE https://185.187.170.228/api/devices/kitchen_sensor_01
+DELETE https://broker.example.com/api/devices/kitchen_sensor_01
 Authorization: Bearer <access_token>
 ```
 
@@ -182,7 +185,7 @@ commands are published by the app client.
 
 ## MQTT contract for one or many devices
 
-The app connects to `185.187.170.228:8883` with TLS, the broker CA, and the
+The app connects to `broker.example.com:8883` with TLS, the broker CA, and the
 **human** username/password. Each device connects to the same broker with its
 own generated `dev-...` username/password. The broker does not require a
 client certificate. Use a unique MQTT client ID for each app session and

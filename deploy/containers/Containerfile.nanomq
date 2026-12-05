@@ -1,0 +1,7 @@
+FROM docker.io/emqx/nanomq:0.25.6-full
+
+COPY scripts/nanomq-acl-watcher.sh /usr/local/bin/nanomq-acl-watcher
+RUN chmod 755 /usr/local/bin/nanomq-acl-watcher
+
+ENTRYPOINT ["/usr/local/bin/nanomq-acl-watcher"]
+CMD []

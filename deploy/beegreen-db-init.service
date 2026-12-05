@@ -1,0 +1,9 @@
+[Unit]
+Description=Initialize BeeGreen MQTT database
+Requires=beegreen-mysql.service
+After=beegreen-mysql.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+ExecStart=/usr/bin/podman run --rm --name beegreen-db-init --network beegreen_backend --env-file=/opt/beegreen-mqtt/secrets/db-init.env --volume=/opt/beegreen-mqtt/db:/migrations:ro,Z docker.io/library/mysql:8.0 sh /migrations/init-db.sh

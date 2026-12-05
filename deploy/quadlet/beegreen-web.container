@@ -1,0 +1,19 @@
+[Unit]
+Description=BeeGreen public HTTPS dashboard
+Requires=beegreen-auth.service
+After=beegreen-auth.service
+
+[Container]
+Image=docker.io/library/caddy:2
+Pull=never
+ContainerName=beegreen-web
+Network=host
+Volume=/opt/beegreen-mqtt/runtime/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+Volume=/opt/beegreen-mqtt/secrets/web:/etc/caddy/certs:ro,Z
+
+[Service]
+Restart=always
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -1,30 +1,99 @@
 services:
   mysql:
-    image: mysql:8.0
+    image: docker.io/library/mysql:8.0
     command: --default-authentication-plugin=mysql_native_password
-    ports:
-      - "3307:3306"
     environment:
-      - MYSQL_ROOT_PASSWORD=supersecret
-      - MYSQL_DATABASE=vernemq_db
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE in .env}
+      APP_DB_USER: ${APP_DB_USER:?Set APP_DB_USER in .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
     volumes:
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:Z
-      - ./database:/var/lib/mysql:Z
+      - ${MYSQL_DATA_DIR:-./database}:/var/lib/mysql:Z
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p$$MYSQL_ROOT_PASSWORD"]
       interval: 5s
       timeout: 10s
       retries: 10
+    networks:
+      - backend
 
-  vernemq:
-    build: .
-    ports:
-      - "1883:1883"
-      - "8888:8888"
-      - "8883:8883"      # 🚀 MQTTS Port
-      - "8884:8884"      # 🚀 WSS Port
+  db-init:
+    image: docker.io/library/mysql:8.0
+    command: ["sh", "/migrations/init-db.sh"]
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?Set MYSQL_DATABASE in .env}
+      APP_DB_USER: ${APP_DB_USER:?Set APP_DB_USER in .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
+      SCHEMA_PATH: /migrations/init.sql
+      USER_ID_MIGRATION_PATH: /migrations/migrate-user-ids.sql
     volumes:
-      - ./certs:/vernemq/etc/certs:ro,Z # 🚀 Mount certificates (read-only)
+      - ./db:/migrations:ro,Z
     depends_on:
       mysql:
         condition: service_healthy
+    networks:
+      - backend
+
+  auth-api:
+    build:
+      context: .
+      dockerfile: deploy/containers/Containerfile.auth
+    environment:
+      DB_HOST: mysql
+      DB_NAME: ${MYSQL_DATABASE:?Set MYSQL_DATABASE in .env}
+      DB_USER: ${APP_DB_USER:?Set APP_DB_USER in .env}
+      DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD in .env}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      NANOMQ_ACL_FILE: /var/lib/nanomq-acl/nanomq_acl.conf
+      NANOMQ_ACL_MODE: ${NANOMQ_ACL_MODE:-static}
+    command:
+      ["sh", "-c", "python acl_sync.py && exec gunicorn --bind 0.0.0.0:5000 --workers 2 --threads 4 --timeout 15 app:app"]
+    expose:
+      - "5000"
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - ${NANOMQ_ACL_DIR:-./runtime/acl}:/var/lib/nanomq-acl:U,z
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; from pathlib import Path; raise SystemExit(os.environ.get('NANOMQ_ACL_MODE', 'static') == 'static' and not Path('/var/lib/nanomq-acl/nanomq_acl.conf').is_file())"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    networks:
+      - backend
+
+  nanomq:
+    build:
+      context: .
+      dockerfile: deploy/containers/Containerfile.nanomq
+    environment:
+      NANOMQ_ACL_MODE: ${NANOMQ_ACL_MODE:-static}
+    ports:
+      - "8883:8883"
+      - "8884:8884"
+    volumes:
+      - ./config/nanomq:/etc/nanomq/configs:ro,Z
+      - ${TLS_CERT_DIR:-./certs}:/etc/nanomq/certs:ro,U,Z
+      - ${NANOMQ_ACL_DIR:-./runtime/acl}:/etc/nanomq/acl:ro,z
+    depends_on:
+      auth-api:
+        condition: service_healthy
+    networks:
+      - public
+      - backend
+
+networks:
+  # The broker is attached to both networks; MySQL and the auth API use only
+  # the isolated backend network.
+  public:
+    name: beegreen_public
+    external: true
+  backend:
+    name: beegreen_backend
+    external: true

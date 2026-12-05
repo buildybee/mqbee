@@ -1,0 +1,18 @@
+[Unit]
+Description=BeeGreen MQTT authentication API
+Requires=beegreen-db-init.service
+After=beegreen-db-init.service
+
+[Container]
+Image=localhost/beegreen-auth:cloud
+Pull=never
+ContainerName=beegreen-auth
+Network=beegreen-public.network
+Network=beegreen-backend.network
+NetworkAlias=auth-api
+EnvironmentFile=/opt/beegreen-mqtt/secrets/auth.env
+PublishPort=127.0.0.1:5000:5000
+
+[Service]
+Restart=always
+TimeoutStartSec=900

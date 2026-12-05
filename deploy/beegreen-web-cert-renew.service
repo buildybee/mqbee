@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew BeeGreen dashboard IP certificate
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=900
+ExecStart=/opt/beegreen-mqtt/deploy/renew-web-cert.sh

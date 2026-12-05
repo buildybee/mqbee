@@ -1,0 +1,15 @@
+.git
+.bee.log
+.env
+.env.*
+database
+certs
+runtime
+venv
+__pycache__
+*.pem
+*.key
+*.csr
+secrets/
+acme/
+backups/

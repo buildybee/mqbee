@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Home Automation User Management</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #f5f5f5;
+        }
+
+        .container {
+            background: white;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            margin-bottom: 20px;
+        }
+
+        .form-group {
+            margin-bottom: 15px;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 5px;
+            font-weight: bold;
+        }
+
+        input, select, button {
+            width: 100%;
+            padding: 8px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            box-sizing: border-box;
+        }
+
+        button {
+            background-color: #007bff;
+            color: white;
+            cursor: pointer;
+            font-size: 16px;
+            margin-top: 10px;
+        }
+
+        button:hover {
+            background-color: #0056b3;
+        }
+
+        .success {
+            color: #28a745;
+            background-color: #d4edda;
+            border: 1px solid #c3e6cb;
+            padding: 10px;
+            border-radius: 4px;
+            margin-top: 10px;
+        }
+
+        .error {
+            color: #dc3545;
+            background-color: #f8d7da;
+            border: 1px solid #f5c6cb;
+            padding: 10px;
+            border-radius: 4px;
+            margin-top: 10px;
+        }
+
+        .hidden {
+            display: none;
+        }
+
+        .device-list {
+            background-color: #f8f9fa;
+            padding: 15px;
+            border-radius: 4px;
+            margin-top: 10px;
+        }
+
+        .device-item {
+            padding: 8px;
+            margin: 5px 0;
+            background-color: white;
+            border-radius: 4px;
+            border: 1px solid #ddd;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .device-console-option {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            margin: 0;
+            font-weight: normal;
+            cursor: pointer;
+        }
+
+        .device-console-option input {
+            width: auto;
+            margin: 0;
+        }
+
+        .remove-btn {
+            background-color: #dc3545;
+            color: white;
+            border: none;
+            padding: 5px 10px;
+            border-radius: 4px;
+            cursor: pointer;
+            width: auto;
+        }
+
+        .remove-btn:hover {
+            background-color: #c82333;
+        }
+
+        .topics {
+            background-color: #e9ecef;
+            padding: 10px;
+            border-radius: 4px;
+            margin: 5px 0;
+        }
+
+        .topic-item {
+            font-family: monospace;
+            font-size: 12px;
+            padding: 2px 0;
+        }
+
+        .console-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            margin-top: 20px;
+        }
+
+        .console-header h3, .console-header button {
+            margin: 0;
+        }
+
+        .console-header button {
+            width: auto;
+        }
+
+        #mqtt-console-status {
+            color: #465468;
+            margin: 8px 0;
+        }
+
+        #mqtt-console-messages {
+            min-height: 150px;
+            max-height: 420px;
+            overflow: auto;
+            margin: 0;
+            padding: 12px;
+            list-style: none;
+            border-radius: 6px;
+            background: #162234;
+            color: #edf3fa;
+            font-family: monospace;
+            overflow-wrap: anywhere;
+        }
+
+        #mqtt-console-messages:empty::before {
+            content: attr(data-empty-message);
+            color: #c3ccda;
+        }
+
+        .console-message + .console-message {
+            border-top: 1px solid #41516a;
+            margin-top: 10px;
+            padding-top: 10px;
+        }
+
+        .console-message time {
+            color: #c3ccda;
+        }
+
+        .console-message strong {
+            color: #99dfcf;
+        }
+
+        .console-message pre {
+            margin: 5px 0 0;
+            white-space: pre-wrap;
+        }
+
+        #device-credentials {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+    </style>
+</head>
+<body>
+    <h1>🏠 Home Automation User Management</h1>
+
+    <!-- Login/Register Section -->
+    <div class="container" id="auth-section">
+        <h2>Authentication</h2>
+
+        <div class="form-group">
+            <label for="username">Username:</label>
+            <input type="text" id="username" placeholder="Enter username">
+        </div>
+
+        <div class="form-group">
+            <label for="password">Password:</label>
+            <input type="password" id="password" placeholder="Enter password">
+        </div>
+
+        <button onclick="login()">Login</button>
+        <button onclick="register()">Register</button>
+
+        <div id="auth-message"></div>
+    </div>
+
+    <!-- Dashboard Section -->
+    <div class="container hidden" id="dashboard-section">
+        <h2>Dashboard</h2>
+
+        <div class="form-group">
+            <button onclick="logout()">Logout</button>
+        </div>
+
+        <div id="user-info"></div>
+
+        <h3>Device Management</h3>
+        <div class="form-group">
+            <label for="device-id">Device ID:</label>
+            <input type="text" id="device-id" placeholder="e.g., esp32_sensor1">
+        </div>
+
+        <button onclick="addDevice()">Add Device</button>
+        <button onclick="loadDevices()">Refresh Devices</button>
+
+        <div id="device-credentials-section" class="device-list hidden">
+            <h4>Device MQTT credentials — copy them now</h4>
+            <pre id="device-credentials"></pre>
+            <button onclick="clearDeviceCredentials()">Hide credentials</button>
+        </div>
+
+        <div id="device-list"></div>
+
+        <template id="device-row-template">
+            <div class="device-item">
+                <span class="device-name"></span>
+                <label class="device-console-option">
+                    <input type="checkbox"> Show in console
+                </label>
+                <button type="button" class="remove-btn rotate-device">New MQTT password</button>
+                <button type="button" class="remove-btn remove-device">Remove</button>
+            </div>
+        </template>
+
+        <div id="mqtt-topics-section" class="hidden">
+            <h3>Device MQTT subscriptions</h3>
+            <div id="mqtt-topics" class="topics"></div>
+        </div>
+
+        <div class="console-header">
+            <h3>MQTT console</h3>
+            <button type="button" id="mqtt-console-clear">Clear</button>
+        </div>
+        <p id="mqtt-console-status" role="status"></p>
+        <ol id="mqtt-console-messages" aria-label="Received MQTT messages" data-empty-message="Select a device to show its messages"></ol>
+
+        <div id="dashboard-message"></div>
+    </div>
+
+    <script src="/static/vendor/mqtt-5.16.0.min.js"></script>
+    <script src="/static/mqtt-console.js"></script>
+    <script>
+        let authToken = null;
+        let deviceRequest = 0;
+        const consoleDevices = new Set();
+
+        const API_BASE = '/api';
+
+        function showMessage(elementId, message, isError = false) {
+            const element = document.getElementById(elementId);
+            element.innerHTML = message;
+            element.className = isError ? 'error' : 'success';
+            setTimeout(() => {
+                element.innerHTML = '';
+                element.className = '';
+            }, 5000);
+        }
+
+        async function apiCall(endpoint, method = 'GET', data = null) {
+            const headers = {
+                'Content-Type': 'application/json'
+            };
+
+            if (authToken) {
+                headers['Authorization'] = `Bearer ${authToken}`;
+            }
+
+            const config = {
+                method: method,
+                headers: headers
+            };
+
+            if (data) {
+                config.body = JSON.stringify(data);
+            }
+
+            try {
+                const response = await fetch(`${API_BASE}${endpoint}`, config);
+                const result = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(result.error || 'API call failed');
+                }
+
+                return result;
+            } catch (error) {
+                throw error;
+            }
+        }
+
+        async function register() {
+            const username = document.getElementById('username').value;
+            const password = document.getElementById('password').value;
+
+            if (!username || !password) {
+                showMessage('auth-message', 'Please enter username and password', true);
+                return;
+            }
+
+            try {
+                const result = await apiCall('/auth/register', 'POST', { username, password });
+                showMessage('auth-message', result.message);
+            } catch (error) {
+                showMessage('auth-message', error.message, true);
+            }
+        }
+
+        async function login() {
+            const username = document.getElementById('username').value;
+            const password = document.getElementById('password').value;
+
+            if (!username || !password) {
+                showMessage('auth-message', 'Please enter username and password', true);
+                return;
+            }
+
+            try {
+                const result = await apiCall('/auth/login', 'POST', { username, password });
+                authToken = result.access_token;
+                document.getElementById('password').value = '';
+
+                document.getElementById('auth-section').classList.add('hidden');
+                document.getElementById('dashboard-section').classList.remove('hidden');
+
+                document.getElementById('user-info').innerHTML = `
+                    <div class="success">Welcome, ${result.username}!</div>
+                `;
+
+                mqttConsole.connect(result.username, password);
+                loadDevices();
+            } catch (error) {
+                showMessage('auth-message', error.message, true);
+            }
+        }
+
+        function logout() {
+            authToken = null;
+            consoleDevices.clear();
+            mqttConsole.disconnect();
+            clearDeviceCredentials();
+            renderDeviceSubscriptions([]);
+            document.getElementById('device-list').replaceChildren();
+            document.getElementById('auth-section').classList.remove('hidden');
+            document.getElementById('dashboard-section').classList.add('hidden');
+            document.getElementById('username').value = '';
+            document.getElementById('password').value = '';
+        }
+
+        async function addDevice() {
+            const deviceId = document.getElementById('device-id').value;
+
+            if (!deviceId) {
+                showMessage('dashboard-message', 'Please enter a device ID', true);
+                return;
+            }
+
+            try {
+                clearDeviceCredentials();
+                const result = await apiCall(`/devices/${deviceId}`, 'POST');
+                showMessage('dashboard-message', result.message);
+                if (result.credentials_created) {
+                    showDeviceCredentials(result);
+                } else {
+                    showMessage('dashboard-message', 'Device already registered. Use New MQTT password if the original was lost.');
+                }
+                document.getElementById('device-id').value = '';
+                loadDevices();
+            } catch (error) {
+                showMessage('dashboard-message', error.message, true);
+            }
+        }
+
+        function showDeviceCredentials(result) {
+            document.getElementById('device-credentials').textContent =
+                `Device ID: ${result.device_id}\nMQTT username: ${result.mqtt_username}\nMQTT password: ${result.mqtt_password}\nAllowed topic: ${result.topic_filter}`;
+            document.getElementById('device-credentials-section').classList.remove('hidden');
+        }
+
+        function clearDeviceCredentials() {
+            document.getElementById('device-credentials').textContent = '';
+            document.getElementById('device-credentials-section').classList.add('hidden');
+        }
+
+        async function rotateDevicePassword(deviceId) {
+            if (!confirm(`Generate a new MQTT password for ${deviceId}? The old password will stop working on the next connection.`)) {
+                return;
+            }
+            try {
+                const result = await apiCall(`/devices/${deviceId}/credentials`, 'POST');
+                showDeviceCredentials(result);
+                showMessage('dashboard-message', result.message);
+            } catch (error) {
+                showMessage('dashboard-message', error.message, true);
+            }
+        }
+
+        async function removeDevice(deviceId) {
+            try {
+                const result = await apiCall(`/devices/${deviceId}`, 'DELETE');
+                showMessage('dashboard-message', result.message);
+                clearDeviceCredentials();
+                loadDevices();
+            } catch (error) {
+                showMessage('dashboard-message', error.message, true);
+            }
+        }
+
+        async function loadDevices() {
+            const token = authToken;
+            const request = ++deviceRequest;
+            try {
+                const result = await apiCall('/devices');
+                if (authToken !== token || request !== deviceRequest) {
+                    return;
+                }
+                const deviceList = document.getElementById('device-list');
+                const ownedDevices = new Set(result.devices);
+                for (const device of consoleDevices) {
+                    if (!ownedDevices.has(device)) {
+                        consoleDevices.delete(device);
+                    }
+                }
+                updateConsoleSubscriptions();
+
+                if (result.devices.length === 0) {
+                    deviceList.innerHTML = '<div class="device-list">No devices found</div>';
+                    return;
+                }
+
+                const list = document.createElement('div');
+                list.className = 'device-list';
+                const heading = document.createElement('h4');
+                heading.textContent = 'Your Devices';
+                list.append(heading);
+
+                const template = document.getElementById('device-row-template');
+                for (const device of result.devices) {
+                    const row = template.content.cloneNode(true);
+                    row.querySelector('.device-name').textContent = device;
+                    const checkbox = row.querySelector('input');
+                    checkbox.checked = consoleDevices.has(device);
+                    checkbox.setAttribute('aria-label', `Show ${device} in console`);
+                    checkbox.addEventListener('change', () => {
+                        if (checkbox.checked) {
+                            consoleDevices.add(device);
+                        } else {
+                            consoleDevices.delete(device);
+                        }
+                        updateConsoleSubscriptions();
+                    });
+                    row.querySelector('.rotate-device').addEventListener('click', () => rotateDevicePassword(device));
+                    row.querySelector('.remove-device').addEventListener('click', () => removeDevice(device));
+                    list.append(row);
+                }
+                deviceList.replaceChildren(list);
+            } catch (error) {
+                if (authToken === token && request === deviceRequest) {
+                    showMessage('dashboard-message', error.message, true);
+                }
+            }
+        }
+
+        function updateConsoleSubscriptions() {
+            const devices = [...consoleDevices];
+            renderDeviceSubscriptions(devices);
+            mqttConsole.watchDevices(devices);
+        }
+
+        function renderDeviceSubscriptions(devices) {
+            const topics = devices.map(device => {
+                const item = document.createElement('div');
+                item.className = 'topic-item';
+                item.textContent = `${device}/#`;
+                return item;
+            });
+            document.getElementById('mqtt-topics').replaceChildren(...topics);
+            document.getElementById('mqtt-topics-section').classList.toggle('hidden', topics.length === 0);
+        }
+
+        // Initialize
+        document.addEventListener('DOMContentLoaded', function() {
+            console.log('Home Automation User Management System loaded');
+        });
+    </script>
+</body>
+</html>

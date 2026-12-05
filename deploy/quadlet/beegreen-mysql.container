@@ -1,0 +1,17 @@
+[Unit]
+Description=BeeGreen MySQL
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=docker.io/library/mysql:8.0
+ContainerName=beegreen-mysql
+Network=beegreen-backend.network
+NetworkAlias=mysql
+EnvironmentFile=/opt/beegreen-mqtt/secrets/mysql.env
+Volume=/opt/beegreen-mqtt/database:/var/lib/mysql:Z
+Exec=mysqld --default-authentication-plugin=mysql_native_password
+
+[Service]
+Restart=always
+TimeoutStartSec=900
