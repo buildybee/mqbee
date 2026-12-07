@@ -14,6 +14,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, create_access_token, get_jwt_identity, jwt_required
 from mysql.connector import Error
+from mysql.connector.errorcode import ER_DUP_ENTRY
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from acl_renderer import acl_mode, render_acl_file
@@ -54,8 +55,12 @@ DB_CONFIG = {
 USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_]{3,128}$")
 DEVICE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 DEVICE_MQTT_USERNAME_PREFIX = "dev-"
+DEVICE_SETUP_USERNAME_PREFIX = "dev-s-"
+DEVICE_SETUP_LIFETIME_SECONDS = 30 * 60
 # The ticker reserves one byte in each 32-byte field for the null terminator.
 DEVICE_MQTT_CREDENTIAL_MAX_LENGTH = 31
+DEVICE_MQTT_USERNAME_PATTERN = re.compile(r"dev-[a-z0-9_-]{1,27}")
+DEVICE_MQTT_PASSWORD_PATTERN = re.compile(r"[A-Za-z0-9_-]{22,31}")
 
 
 class DatabaseManager:
@@ -342,64 +347,82 @@ class UserManager:
 
 class DeviceManager:
     @staticmethod
-    def add_device_access(username, device_id):
+    def lock_device_claim(cursor, user_id, device_id):
+        cursor.execute(
+            """
+            INSERT INTO mqtt_devices (owner_user_id, device_id)
+            VALUES (%s, %s)
+            ON DUPLICATE KEY UPDATE device_id = device_id
+            """,
+            (user_id, device_id),
+        )
+        cursor.execute(
+            """
+            SELECT owner_user_id, device_id FROM mqtt_devices
+            WHERE device_id = %s FOR UPDATE
+            """,
+            (device_id,),
+        )
+        return cursor.fetchone()
+
+    @staticmethod
+    def grant_device_access(cursor, user_id, device_id):
+        cursor.execute(
+            """
+            INSERT INTO mqtt_device_access (user_id, device_id, can_publish, can_subscribe)
+            VALUES (%s, %s, TRUE, TRUE)
+            ON DUPLICATE KEY UPDATE can_publish = TRUE, can_subscribe = TRUE
+            """,
+            (user_id, device_id),
+        )
+
+    @staticmethod
+    def add_device_access(username, device_id, supplied_credentials=None):
         if not DEVICE_ID_PATTERN.fullmatch(device_id):
-            return False, "Invalid device ID format"
+            return {"error": "Invalid device ID format"}, 400
 
         connection = DatabaseManager.get_connection()
         if not connection:
-            return False, "Database unavailable"
+            return {"error": "Database unavailable"}, 503
 
         cursor = None
-        mqtt_password = None
+        password_to_return = None
         try:
+            # Read the latest credential after waiting for the device row lock.
+            connection.start_transaction(isolation_level="READ COMMITTED")
             cursor = connection.cursor(dictionary=True, buffered=True)
             cursor.execute("SELECT user_id FROM mqtt_users WHERE username = %s", (username,))
             user = cursor.fetchone()
             if not user:
                 connection.rollback()
-                return False, "User not found"
+                return {"error": "User not found"}, 400
             user_id = user["user_id"]
 
-            cursor.execute(
-                """
-                INSERT INTO mqtt_devices (owner_user_id, device_id)
-                VALUES (%s, %s)
-                ON DUPLICATE KEY UPDATE device_id = device_id
-                """,
-                (user_id, device_id),
-            )
-            cursor.execute(
-                """
-                SELECT owner_user_id FROM mqtt_devices
-                WHERE device_id = %s FOR UPDATE
-                """,
-                (device_id,),
-            )
-            owner = cursor.fetchone()
+            owner = DeviceManager.lock_device_claim(cursor, user_id, device_id)
             if not owner or owner["owner_user_id"] != user_id:
                 connection.rollback()
-                return False, "Device already registered to another user"
+                return {"error": "Device already registered to another user"}, 409
+            device_id = owner["device_id"]
             cursor.execute(
                 """
-                INSERT INTO mqtt_device_access (user_id, device_id, can_publish, can_subscribe)
-                VALUES (%s, %s, TRUE, TRUE)
-                ON DUPLICATE KEY UPDATE can_publish = TRUE, can_subscribe = TRUE
-                """,
-                (user_id, device_id),
-            )
-            cursor.execute(
-                """
-                SELECT mqtt_username FROM mqtt_device_credentials
+                SELECT mqtt_username, password_hash FROM mqtt_device_credentials
                 WHERE owner_user_id = %s AND device_id = %s
                 """,
                 (user_id, device_id),
             )
             credential = cursor.fetchone()
+            credentials_created = credential is None
             if credential:
                 mqtt_username = credential["mqtt_username"]
+                if supplied_credentials is not None:
+                    supplied_username, supplied_password = supplied_credentials
+                    if mqtt_username != supplied_username or not check_password_hash(
+                        credential["password_hash"], supplied_password
+                    ):
+                        connection.rollback()
+                        return {"error": "Device already has different MQTT credentials"}, 409
             else:
-                mqtt_username, mqtt_password = generate_device_credentials()
+                mqtt_username, mqtt_password = supplied_credentials or generate_device_credentials()
                 cursor.execute(
                     """
                     INSERT INTO mqtt_device_credentials
@@ -408,26 +431,32 @@ class DeviceManager:
                     """,
                     (user_id, device_id, mqtt_username, make_password_hash(mqtt_password)),
                 )
+                if supplied_credentials is None:
+                    password_to_return = mqtt_password
+
+            DeviceManager.grant_device_access(cursor, user_id, device_id)
             connection.commit()
         except Error as error:
             connection.rollback()
-            logger.error("Device registration error: %s", error)
-            return False, "Failed to register device"
+            if supplied_credentials is not None and error.errno == ER_DUP_ENTRY:
+                return {"error": "MQTT username is already in use"}, 409
+            logger.error("Device registration database error: %s", error.errno)
+            return {"error": "Failed to register device"}, 503
         finally:
             if cursor:
                 cursor.close()
             connection.close()
 
         acl_ready, message = DeviceManager.rebuild_acl()
-        return True, {
+        return {
             "message": message,
             "device_id": device_id,
             "mqtt_username": mqtt_username,
-            "mqtt_password": mqtt_password,
-            "credentials_created": mqtt_password is not None,
+            "mqtt_password": password_to_return,
+            "credentials_created": credentials_created,
             "topic_filter": f"{device_id}/#",
             "acl_ready": acl_ready,
-        }
+        }, 200
 
     @staticmethod
     def rotate_device_password(username, device_id):
@@ -602,6 +631,165 @@ class DeviceManager:
             return False, "Device access changed but ACL rendering failed"
 
 
+class DeviceSetupManager:
+    @staticmethod
+    def create(username):
+        mqtt_username, mqtt_password = generate_device_credentials(
+            DEVICE_SETUP_USERNAME_PREFIX + secrets.token_hex(12)
+        )
+        inserted = DatabaseManager.execute_query(
+            """
+            INSERT INTO mqtt_device_setups (mqtt_username, owner_user_id, password_hash, expires_at)
+            SELECT %s, user_id, %s, TIMESTAMPADD(SECOND, %s, UTC_TIMESTAMP())
+            FROM mqtt_users WHERE username = %s
+            """,
+            (mqtt_username, make_password_hash(mqtt_password), DEVICE_SETUP_LIFETIME_SECONDS, username),
+        )
+        if inserted is None:
+            return {"error": "Device setup unavailable"}, 503
+        if not inserted:
+            return {"error": "User not found"}, 404
+        return {
+            "setup_id": mqtt_username,
+            "mqtt_username": mqtt_username,
+            "mqtt_password": mqtt_password,
+            "expires_in": DEVICE_SETUP_LIFETIME_SECONDS,
+        }, 201
+
+    @staticmethod
+    def get_status(username, setup_id):
+        records = DatabaseManager.execute_query(
+            """
+            SELECT setup.device_id, setup.acl_ready,
+              CASE
+                WHEN setup.status = 'pending' AND setup.expires_at <= UTC_TIMESTAMP() THEN 'expired'
+                WHEN setup.status = 'complete' AND credential.mqtt_username IS NULL THEN 'superseded'
+                ELSE setup.status
+              END AS status
+            FROM mqtt_device_setups AS setup
+            JOIN mqtt_users AS users ON users.user_id = setup.owner_user_id
+            LEFT JOIN mqtt_device_credentials AS credential
+              ON credential.mqtt_username = setup.mqtt_username
+              AND credential.owner_user_id = setup.owner_user_id
+              AND credential.device_id = setup.device_id
+            WHERE users.username = %s AND setup.mqtt_username = %s
+            """,
+            (username, setup_id),
+            fetch=True,
+        )
+        if records is None:
+            return {"error": "Device setup unavailable"}, 503
+        if not records:
+            return {"error": "Device setup not found"}, 404
+        setup = records[0]
+        return {
+            "setup_id": setup_id,
+            "status": setup["status"],
+            "device_id": setup["device_id"],
+            "acl_ready": setup["status"] == "complete" and bool(setup["acl_ready"]),
+        }, 200
+
+    @staticmethod
+    def activate_pending(cursor, setup, device_id):
+        user_id = setup["owner_user_id"]
+        mqtt_username = setup["mqtt_username"]
+        device = DeviceManager.lock_device_claim(cursor, user_id, device_id)
+        if device["owner_user_id"] != user_id or device["device_id"] != device_id:
+            conflict = "ownership_conflict" if device["owner_user_id"] != user_id else "device_id_conflict"
+            cursor.execute(
+                """
+                UPDATE mqtt_device_setups SET status = %s, password_hash = NULL
+                WHERE mqtt_username = %s
+                """,
+                (conflict, mqtt_username),
+            )
+            return False
+
+        cursor.execute(
+            "DELETE FROM mqtt_device_credentials WHERE owner_user_id = %s AND device_id = %s",
+            (user_id, device_id),
+        )
+        cursor.execute(
+            """
+            INSERT INTO mqtt_device_credentials (owner_user_id, device_id, mqtt_username, password_hash)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (user_id, device_id, mqtt_username, setup["password_hash"]),
+        )
+        DeviceManager.grant_device_access(cursor, user_id, device_id)
+        cursor.execute(
+            """
+            UPDATE mqtt_device_setups SET status = 'complete', password_hash = NULL,
+              device_id = %s, acl_ready = %s WHERE mqtt_username = %s
+            """,
+            (device_id, ACL_MODE == "http", mqtt_username),
+        )
+        return True
+
+    @staticmethod
+    def authenticate(mqtt_username, password, client_id):
+        if not DEVICE_ID_PATTERN.fullmatch(client_id):
+            return False
+
+        connection = DatabaseManager.get_connection()
+        if not connection:
+            return False
+        cursor = None
+        try:
+            connection.start_transaction(isolation_level="READ COMMITTED")
+            cursor = connection.cursor(dictionary=True, buffered=True)
+            cursor.execute(
+                """
+                SELECT mqtt_username, owner_user_id, password_hash, status, device_id, acl_ready,
+                  expires_at <= UTC_TIMESTAMP() AS expired
+                FROM mqtt_device_setups WHERE mqtt_username = %s FOR UPDATE
+                """,
+                (mqtt_username,),
+            )
+            setup = cursor.fetchone()
+            if not setup or setup["mqtt_username"] != mqtt_username:
+                return False
+
+            if setup["status"] == "pending":
+                if setup["expired"] or not check_password_hash(setup["password_hash"], password):
+                    return False
+                accepted = DeviceSetupManager.activate_pending(cursor, setup, client_id)
+                connection.commit()
+                if not accepted:
+                    return False
+            elif setup["status"] == "complete" and setup["device_id"] == client_id:
+                cursor.execute(
+                    """
+                    SELECT password_hash FROM mqtt_device_credentials
+                    WHERE mqtt_username = %s AND device_id = %s AND owner_user_id = %s
+                    """,
+                    (mqtt_username, client_id, setup["owner_user_id"]),
+                )
+                credential = cursor.fetchone()
+                if not credential or not check_password_hash(credential["password_hash"], password):
+                    return False
+            else:
+                return False
+        except Error as error:
+            connection.rollback()
+            logger.error("Device setup authentication database error: %s", error.errno)
+            return False
+        finally:
+            if cursor:
+                cursor.close()
+            connection.close()
+
+        if ACL_MODE == "http" or setup["acl_ready"]:
+            return True
+        acl_ready, _ = DeviceManager.rebuild_acl()
+        if acl_ready:
+            DatabaseManager.execute_query(
+                "UPDATE mqtt_device_setups SET acl_ready = TRUE WHERE mqtt_username = %s",
+                (mqtt_username,),
+            )
+        return acl_ready
+
+
 @app.route("/")
 def serve_frontend():
     return send_from_directory("static", "index.html")
@@ -645,15 +833,47 @@ def get_devices():
     return jsonify({"devices": DeviceManager.get_user_devices(get_jwt_identity())}), 200
 
 
+@app.route("/api/device-setups", methods=["POST"])
+@jwt_required()
+def create_device_setup():
+    result, status = DeviceSetupManager.create(get_jwt_identity())
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
+
+
+@app.route("/api/device-setups/<setup_id>", methods=["GET"])
+@jwt_required()
+def get_device_setup(setup_id):
+    result, status = DeviceSetupManager.get_status(get_jwt_identity(), setup_id)
+    return jsonify(result), status
+
+
 @app.route("/api/devices/<device_id>", methods=["POST"])
 @jwt_required()
 def add_device(device_id):
-    success, result = DeviceManager.add_device_access(get_jwt_identity(), device_id)
-    if success:
-        response = jsonify(result)
-        response.headers["Cache-Control"] = "no-store"
-        return response, 200
-    return jsonify({"error": result}), 409 if result == "Device already registered to another user" else 400
+    supplied_credentials = None
+    if request.get_data():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Expected a JSON object"}), 400
+        if data:
+            mqtt_username = data.get("mqtt_username")
+            mqtt_password = data.get("mqtt_password")
+            if (
+                not isinstance(mqtt_username, str)
+                or not DEVICE_MQTT_USERNAME_PATTERN.fullmatch(mqtt_username)
+                or mqtt_username.startswith(DEVICE_SETUP_USERNAME_PREFIX)
+            ):
+                return jsonify({"error": "Invalid or missing mqtt_username"}), 400
+            if not isinstance(mqtt_password, str) or not DEVICE_MQTT_PASSWORD_PATTERN.fullmatch(mqtt_password):
+                return jsonify({"error": "Invalid or missing mqtt_password"}), 400
+            supplied_credentials = (mqtt_username, mqtt_password)
+
+    result, status = DeviceManager.add_device_access(get_jwt_identity(), device_id, supplied_credentials)
+    response = jsonify(result)
+    response.headers["Cache-Control"] = "no-store"
+    return response, status
 
 
 @app.route("/api/devices/<device_id>/credentials", methods=["POST"])
@@ -714,6 +934,11 @@ def rebuild_acl():
 def mqtt_auth():
     username = request.form.get("username", "")
     password = request.form.get("password", "")
+    if username.startswith(DEVICE_SETUP_USERNAME_PREFIX):
+        client_id = request.form.get("clientid", "")
+        if password and DeviceSetupManager.authenticate(username, password, client_id):
+            return "", 200
+        return "", 403
     if username and password and (
         DeviceManager.authenticate_device(username, password)
         if username.startswith(DEVICE_MQTT_USERNAME_PREFIX)

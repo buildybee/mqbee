@@ -33,27 +33,43 @@ browser CORS checks.
 
 ## End-to-end onboarding flow
 
-1. Register a user with `POST /auth/register`, then log in with
-   `POST /auth/login`. Store the returned JWT in secure app storage.
-2. Obtain the physical device's stable ID through the app's pairing process.
-   IDs may contain only ASCII letters, digits, `_`, and `-`, up to 128
-   characters. This repository does not implement the pairing transport or
-   proof that the user physically possesses the device.
-3. Call `POST /devices/<device_id>` with the JWT. On first registration, capture
-   the returned `mqtt_username` and `mqtt_password` immediately. The API sends
-   `Cache-Control: no-store` and stores only a hash of the password.
-4. Pass the broker IP, port `8883`, MQTT CA certificate, device MQTT username,
-   password, device ID, and agreed topic names to the physical device through
-   the pairing channel. Never pass the user's password or JWT to a device.
-5. The device connects with TLS verification enabled and uses only
-   `<device_id>/#`. The app connects as the human user and subscribes/publishes
-   to that device's topics.
-6. For another device, repeat steps 2–5 with a different device ID. One user
-   can own multiple devices; every device gets distinct MQTT credentials.
+Use the same **Set up device** flow for a new or previously registered ticker.
+The user provides the home Wi-Fi settings. The backend learns the device ID
+from the ticker's MQTT login.
 
-The first account to register a device ID owns it. Another account receives
-HTTP `409` for that ID. Device ID ownership is not currently verified against
-a manufacturer registry or a device-side pairing challenge.
+1. Register a new user with `POST /auth/register` if needed, then log in with
+   `POST /auth/login` while online. Store the returned JWT in secure app
+   storage. Load `GET /devices` to restore the account's device list, including
+   after an app reinstall.
+2. Send a bodyless `POST /device-setups` with the JWT.
+   The response contains `setup_id`, `mqtt_username`, `mqtt_password`, and
+   `expires_in` in seconds. The pending setup is valid for 30 minutes. Save
+   the setup ID and pair securely before joining the ticker's setup AP.
+3. Send the ticker its home Wi-Fi settings and the MQTT pair over the
+   authenticated, encrypted pairing channel. Use the broker hostname or
+   IP, port `8883`, and its public CA. Keep the account password and JWT on
+   the phone.
+4. The ticker joins home Wi-Fi and connects to MQTT with the new pair, using
+   its stable hardware ID as the MQTT client ID. The ID must be 1–128 ASCII
+   letters, digits, `_`, or `-`. The backend adds a new ticker to the account.
+   For one already owned by the account, it replaces the stored MQTT
+   credentials and keeps the existing device entry. This happens on the
+   ticker's first accepted login with the pending pair. The new pair works
+   for reconnects.
+5. Once the phone is online again, check `GET /device-setups/<setup_id>`. When
+   `status` is `complete` and `acl_ready` is `true`, refresh `GET /devices`.
+   Confirm a fresh message from the ticker, then clear the temporary password
+   from the phone.
+
+The app and firmware handle the local pairing transport. The backend uses the
+server-issued MQTT pair and the ticker-reported ID to register the device.
+Proof of physical possession would require a factory claim code or a signed
+device challenge.
+
+An expired setup needs a fresh pair. `ownership_conflict` means the ticker
+belongs to another account. `device_id_conflict` means the ticker's ID casing
+differs from the stored ID. `superseded` means the completed setup's pair has
+since been replaced or removed.
 
 ### Example HTTP sequence
 
@@ -81,32 +97,38 @@ Success: HTTP `200` with
 `{"access_token":"<jwt>","username":"alice_01"}`.
 
 ```http
-POST https://broker.example.com/api/devices/kitchen_sensor_01
+POST https://broker.example.com/api/device-setups
 Authorization: Bearer <access_token>
 ```
 
-First registration: HTTP `200`, `Cache-Control: no-store`, with a response like:
+The server issues a fresh pair for setup with HTTP `201` and
+`Cache-Control: no-store`.
 
 ```json
 {
-  "message": "Device access granted; HTTP ACL mode is active",
-  "device_id": "kitchen_sensor_01",
-  "mqtt_username": "dev-<generated-identifier>",
+  "setup_id": "dev-s-<generated-identifier>",
+  "mqtt_username": "dev-s-<generated-identifier>",
   "mqtt_password": "<generated-secret>",
-  "credentials_created": true,
-  "topic_filter": "kitchen_sensor_01/#",
-  "acl_ready": true
+  "expires_in": 1800
 }
 ```
 
-Check `acl_ready` before treating registration as usable. A repeated call for
-the same device is idempotent and returns the same MQTT username with
-`"mqtt_password": null` and `"credentials_created": false`. The original
-password cannot be read again; rotate it if provisioning failed. Newly
-generated usernames and passwords are at most 31 ASCII characters each.
+```http
+GET https://broker.example.com/api/device-setups/<setup_id>
+Authorization: Bearer <access_token>
+```
 
-Register `living_room_01` with another `POST /devices/living_room_01`. The
-user's `GET /devices` response then contains both IDs.
+The setup status starts as `pending` with `device_id: null`. After the ticker
+connects, the server returns its device ID.
+
+```json
+{
+  "setup_id": "dev-s-<generated-identifier>",
+  "status": "complete",
+  "device_id": "4FDFF1-DFF1",
+  "acl_ready": true
+}
+```
 
 ## Public API reference
 
@@ -119,7 +141,9 @@ Paths in this table are relative to `https://broker.example.com/api`.
 | `POST /auth/login` | None | `200` `access_token`, `username` | Log in for a 24-hour JWT |
 | `GET /user/profile` | JWT | `200` username, `publish_acl`, `subscribe_acl` | Read the user's general MQTT topic rules |
 | `GET /devices` | JWT | `200` `{"devices":["..."]}` | List owned devices, sorted by ID |
-| `POST /devices/<device_id>` | JWT | `200` device record and one-time MQTT secret on first registration | Claim and provision a device |
+| `POST /device-setups` | JWT | `201` setup ID, one-time MQTT pair, and expiry in seconds | Create setup credentials before the ticker reports its ID |
+| `GET /device-setups/<setup_id>` | JWT | `200` setup ID, status, device ID, and `acl_ready` | Check the setup from the account that issued it |
+| `POST /devices/<device_id>` | JWT | `200` device record | Direct registration for existing clients that already know the ID |
 | `POST /devices/<device_id>/credentials` | JWT | `200` new MQTT password, username, topic filter, `acl_ready`, message | Rotate a device password |
 | `DELETE /devices/<device_id>` | JWT | `200` message | Remove ownership, topic access, and device credential |
 | `GET /mqtt/topics` | JWT | `200` `{"topics":{"publish":[...],"subscribe":[...]}}` | Read general user topic rules |
@@ -171,11 +195,12 @@ new credential. Only the owner can rotate or delete a device.
 
 | Status | Typical reason |
 | --- | --- |
-| `400` | Invalid username, password length, device ID, or duplicate username |
+| `400` | Invalid account details, device ID, or MQTT credential upload |
 | `401` | Invalid app login or missing/expired JWT |
 | `403` | Authenticated user lacks admin role |
 | `404` | Device absent or not owned by the caller on rotate/delete |
-| `409` | Device ID already owned by another user |
+| `409` | Device owned by another account, device has a different MQTT pair, or MQTT username is in use |
+| `503` | Database unavailable during device registration. Retry the same request |
 
 Application errors generally return `{"error":"..."}`. JWT validation
 errors may instead return `{"msg":"..."}`; handle both forms. There is no
@@ -232,11 +257,16 @@ The public HTTPS proxy does not expose them. Mobile apps and devices must not
 call them; the broker handles authentication and topic authorization when they
 connect or publish/subscribe.
 
+The cloud broker depends on the internal auth service and its database to
+authenticate MQTT reconnects. In HTTP ACL mode it also uses that service for
+topic checks. If the internal service is down, a device with valid saved
+credentials must wait for it to recover before it can log in again.
+
 ## Verification
 
-[cloud_e2e_test.py](./scripts/cloud_e2e_test.py) tests app registration, two
-devices under one user, a later second-device onboarding, distinct concurrent
-commands, MQTT/TLS delivery, topic isolation, password rotation, deletion,
+[cloud_e2e_test.py](./scripts/cloud_e2e_test.py) tests app registration, first
+MQTT login, same-owner reset, ownership rejection, delayed credential upload and
+retry, distinct concurrent commands, MQTT/TLS delivery, topic isolation, deletion,
 database constraints, and cleanup against the live cloud broker. It creates
 disposable users and needs operator SSH access to remove them. See
 [README.md](./README.md#cloud-integration-test) for the command and test limits.

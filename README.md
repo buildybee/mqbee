@@ -68,6 +68,9 @@ podman compose up --build -d
 podman compose ps
 ```
 
+On an existing Compose deployment, run `podman compose run --rm db-init`
+before starting the updated auth service so the device setup table is available.
+
 ## Mounts
 
 | Host path | Container path | Purpose |
@@ -101,6 +104,8 @@ Flask UI/API: `http://127.0.0.1:5000`.
 | POST | `/api/auth/login` | None |
 | GET | `/api/user/profile` | JWT |
 | GET | `/api/devices` | JWT |
+| POST | `/api/device-setups` | JWT |
+| GET | `/api/device-setups/<setup_id>` | JWT |
 | POST, DELETE | `/api/devices/<device_id>` | JWT |
 | POST | `/api/devices/<device_id>/credentials` | JWT |
 | GET | `/api/mqtt/topics` | JWT |
@@ -111,30 +116,27 @@ Flask UI/API: `http://127.0.0.1:5000`.
 
 Use `Authorization: Bearer <access_token>` for JWT routes.
 
-`POST /api/devices/<device_id>` assigns the device to the authenticated user and
-returns `mqtt_username` and a random `mqtt_password` when the credential is first
-created. The mobile app should pass both to the device over its pairing channel.
-The device uses them for MQTTS on port 8883; it can publish and subscribe only
-to `<device_id>/#`. The password is returned once and stored only as a hash.
-Repeating the registration returns the username with `mqtt_password: null`.
-Each device ID has one owner; another account attempting to register the same ID
-receives HTTP 409.
+Call `POST /api/device-setups` while the phone is online, then give the returned
+MQTT pair to the ticker over its setup AP. The ticker's first MQTT login adds
+it to the user's device list or replaces its old credentials under the same
+account. The backend learns the device ID from the ticker. After a reinstall,
+`GET /api/devices` restores the signed-in account's list. See the
+[end-to-end onboarding flow](./README_APP_DEVELOPER.md#end-to-end-onboarding-flow).
 
 ```json
 {
-  "device_id": "esp32_sensor1",
-  "mqtt_username": "dev-<generated-identifier>",
+  "setup_id": "dev-s-<generated-identifier>",
+  "mqtt_username": "dev-s-<generated-identifier>",
   "mqtt_password": "<generated-once>",
-  "credentials_created": true,
-  "topic_filter": "esp32_sensor1/#"
+  "expires_in": 1800
 }
 ```
 
-If the mobile app loses the password, `POST /api/devices/<device_id>/credentials`
-generates a new one and returns it once. The device must be updated with the
-new password before its next MQTT connection. Deleting the device removes its
-credential and topic access. User password changes do not change device
-credentials.
+For a registered device, `POST /api/devices/<device_id>/credentials` generates
+a new password and returns it once. Update the device before its next MQTT
+connection. If pending credentials are lost before registration, repeat local
+pairing with a fresh pair. Deleting a registered device removes its credential
+and topic access.
 
 ## MQTT
 
@@ -155,8 +157,8 @@ python3 scripts/cloud_e2e_test.py \
 ```
 
 The suite checks the live schema's unique device ID and cascading foreign keys,
-user registration and login, two devices under one user, one-time device
-credentials, onboarding a second device after the first is active, simultaneous
+user registration and login, first-connect setup, same-owner reset, offline
+credential upload and conflict handling, simultaneous
 commands to both devices, MQTT/TLS message delivery, topic isolation,
 unauthorized API calls, password rotation, device deletion, and cleanup of its
 temporary users and dependent records. It uses port 8883 and verifies new MQTT

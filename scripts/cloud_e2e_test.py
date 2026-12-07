@@ -37,9 +37,9 @@ def mqtt_args(host, ca, username, password):
     return ["-h", host, "-p", "8883", "--cafile", ca, "-u", username, "-P", password]
 
 
-def publish(host, ca, identity, topic, payload):
+def publish(host, ca, identity, topic, payload, client_id=None):
     return subprocess.run(
-        ["mosquitto_pub", *mqtt_args(host, ca, *identity), "-i", "it-" + secrets.token_hex(5),
+        ["mosquitto_pub", *mqtt_args(host, ca, *identity), "-i", client_id or "it-" + secrets.token_hex(5),
          "-t", topic, "-m", payload, "-q", "1"],
         capture_output=True, text=True, timeout=12,
     )
@@ -91,6 +91,14 @@ def control_multiple(host, ca, app_identity, devices, credentials, suffix):
                 client.communicate()
 
 
+def start_setup(api, token):
+    response = api("POST", "/device-setups", token)
+    check(response.status_code == 201 and response.headers.get("Cache-Control") == "no-store",
+          "app creates a setup without a device ID")
+    setup = response.json()
+    return "/device-setups/" + setup["setup_id"], (setup["mqtt_username"], setup["mqtt_password"])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
@@ -101,6 +109,7 @@ def main():
     suffix = secrets.token_hex(5)
     names = ["itown_" + suffix, "itother_" + suffix]
     devices = ["itdev_" + suffix + "_a", "itdev_" + suffix + "_b"]
+    setup_device = "itsetup_" + suffix
     passwords = [secrets.token_urlsafe(24) for _ in names]
     session = requests.Session()
 
@@ -119,9 +128,10 @@ def main():
             "WHERE constraint_schema=DATABASE() AND delete_rule=" + sql_hex("CASCADE") +
             " AND constraint_name IN (" + ",".join(map(sql_hex, (
                 "mqtt_acl_user_id_fk", "mqtt_devices_owner_user_id_fk",
-                "mqtt_device_access_user_id_fk", "mqtt_device_credentials_device_fk"))) + ")"
+                "mqtt_device_access_user_id_fk", "mqtt_device_credentials_device_fk",
+                "mqtt_device_setups_owner_user_id_fk"))) + ")"
         ))
-        check(schema == ["1", "4"], "unique device ID and four cascading foreign keys")
+        check(schema == ["1", "5"], "unique device ID and cascading foreign keys")
         check(api("POST", "/devices/unauthorized").status_code == 401,
               "device registration requires app token")
         tokens = []
@@ -141,17 +151,47 @@ def main():
         check(api("POST", "/devices/bad%20id", owner).status_code == 400,
               "invalid device ID rejected")
         creds = []
-        for index, device in enumerate(devices):
-            response = api("POST", "/devices/" + device, owner)
-            check(response.status_code == 200, "owner adds device")
+        response = api("POST", "/devices/" + devices[0], owner)
+        check(response.status_code == 200, "owner adds device with server-generated credentials")
+        body = response.json()
+        check(body.get("credentials_created") and bool(body.get("mqtt_password")) and
+              body.get("mqtt_username", "").startswith("dev-") and
+              response.headers.get("Cache-Control") == "no-store", "one-time device credential")
+        creds.append((body["mqtt_username"], body["mqtt_password"]))
+        receive(args.host, args.ca, (names[0], passwords[0]), creds[0],
+                devices[0] + "/telemetry", "first-device-online-" + suffix)
+
+        offline_path = "/devices/" + devices[1]
+        offline_creds = ("dev-" + secrets.token_hex(13), secrets.token_urlsafe(23))
+        offline_claim = dict(zip(("mqtt_username", "mqtt_password"), offline_creds))
+        check(publish(args.host, args.ca, offline_creds, devices[1] + "/telemetry", "pending").returncode != 0,
+              "device MQTT login is rejected before upload")
+        check(api("POST", offline_path, owner, json={"mqtt_username": offline_creds[0]}).status_code == 400,
+              "partial offline credentials are rejected")
+        check(api("POST", offline_path, owner, json={**offline_claim, "mqtt_password": "a" * 32}).status_code == 400,
+              "oversized MQTT password is rejected")
+        check(api("GET", "/devices", owner).json().get("devices") == [devices[0]],
+              "invalid upload creates no device")
+        for initial_upload in (True, False):
+            response = api("POST", offline_path, owner, json=offline_claim)
+            check(response.status_code == 200, "offline credential upload or identical retry succeeds")
             body = response.json()
-            check(body.get("credentials_created") and bool(body.get("mqtt_password")) and
-                  body.get("mqtt_username", "").startswith("dev-") and
-                  response.headers.get("Cache-Control") == "no-store", "one-time device credential")
-            creds.append((body["mqtt_username"], body["mqtt_password"]))
-            if index == 0:
-                receive(args.host, args.ca, (names[0], passwords[0]), creds[0],
-                        device + "/telemetry", "first-device-online-" + suffix)
+            check(body.get("credentials_created") is initial_upload and body.get("mqtt_username") == offline_creds[0]
+                  and body.get("mqtt_password") is None and body.get("acl_ready") is True
+                  and response.headers.get("Cache-Control") == "no-store",
+                  "offline upload reports ACL status and keeps the password out of the response")
+        password_hash_exists = db_query(args.host, args.ssh_key, (
+            "SELECT COUNT(*) FROM mqtt_device_credentials WHERE device_id=" + sql_hex(devices[1]) +
+            " AND password_hash LIKE " + sql_hex("scrypt:%")
+        ))
+        check(password_hash_exists == ["1"], "uploaded password stored as a hash")
+        check(api("POST", offline_path, owner, json={**offline_claim, "mqtt_password": secrets.token_urlsafe(23)}).status_code == 409,
+              "offline retry cannot replace an installed password")
+        check(api("POST", offline_path, outsider, json=offline_claim).status_code == 409,
+              "another account cannot upload credentials for an owned device")
+        check(api("POST", offline_path + "_duplicate", owner, json=offline_claim).status_code == 409,
+              "offline username collision does not claim a second device")
+        creds.append(offline_creds)
         check(creds[0][0] != creds[1][0] and creds[0][1] != creds[1][1],
               "each device has distinct MQTT credentials")
         check(api("GET", "/devices", owner).json().get("devices") == sorted(devices),
@@ -214,11 +254,48 @@ def main():
         check(deleted == ["0", "0", "0"], "device deletion removes database assignments and credential")
         receive(args.host, args.ca, (names[0], passwords[0]), creds[1],
                 devices[1] + "/still-working", "survives-" + suffix)
+
+        first_setup, first_pair = start_setup(api, owner)
+        topic = setup_device + "/telemetry"
+        check(api("GET", first_setup, owner).json().get("status") == "pending",
+              "setup waits for the first MQTT login")
+        check(api("GET", first_setup, outsider).status_code == 404,
+              "setup status belongs to the issuing account")
+        check(api("GET", "/devices", owner).json().get("devices") == [devices[1]],
+              "pending setup creates no device entry")
+        check(publish(args.host, args.ca, first_pair, topic, "paired", setup_device).returncode == 0,
+              "first MQTT login claims the device")
+        first_status = api("GET", first_setup, owner).json()
+        check(first_status.get("status") == "complete" and first_status.get("device_id") == setup_device,
+              "setup reports the device ID from MQTT")
+
+        reset_setup, reset_pair = start_setup(api, owner)
+        check(publish(args.host, args.ca, first_pair, topic, "before-reset", setup_device).returncode == 0,
+              "issuing a setup keeps the device credential active until activation")
+        check(publish(args.host, args.ca, reset_pair, topic, "after-reset", setup_device).returncode == 0,
+              "same owner can set up the device again")
+        check(api("GET", reset_setup, owner).json().get("status") == "complete",
+              "same-owner setup completes")
+        check(api("GET", first_setup, owner).json().get("status") == "superseded",
+              "replacement retires the previous setup")
+        check(publish(args.host, args.ca, first_pair, topic, "revoked", setup_device).returncode != 0,
+              "same-owner setup revokes the old MQTT credential")
+
+        outsider_setup, outsider_pair = start_setup(api, outsider)
+        check(publish(args.host, args.ca, outsider_pair, topic, "rejected", setup_device).returncode != 0,
+              "another account cannot replace an owned device's credentials")
+        check(api("GET", outsider_setup, outsider).json().get("status") == "ownership_conflict",
+              "app can surface an ownership conflict")
+        check(api("GET", "/devices", outsider).json().get("devices") == [] and
+              api("GET", "/devices", owner).json().get("devices") == sorted([devices[1], setup_device]),
+              "the device is listed once under its original owner")
+        check(publish(args.host, args.ca, reset_pair, topic, "reconnect", setup_device).returncode == 0,
+              "active credentials support reconnects after a rejected claim")
     finally:
         names_hex = ",".join(map(sql_hex, names))
         sql = "DELETE FROM mqtt_users WHERE username IN (" + names_hex + ")"
         db_query(args.host, args.ssh_key, sql)
-        devices_hex = ",".join(map(sql_hex, devices))
+        devices_hex = ",".join(map(sql_hex, [*devices, setup_device]))
         remaining = db_query(args.host, args.ssh_key, (
             "SELECT COUNT(*) FROM mqtt_users WHERE username IN (" + names_hex + "); "
             "SELECT COUNT(*) FROM mqtt_devices WHERE device_id IN (" + devices_hex + "); "

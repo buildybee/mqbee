@@ -96,3 +96,16 @@ CREATE TABLE IF NOT EXISTS mqtt_device_credentials (
     FOREIGN KEY (owner_user_id, device_id)
     REFERENCES mqtt_devices(owner_user_id, device_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS mqtt_device_setups (
+  mqtt_username VARCHAR(64) NOT NULL,
+  owner_user_id BIGINT UNSIGNED NOT NULL,
+  password_hash VARCHAR(255) NULL,
+  expires_at DATETIME NOT NULL,
+  status ENUM('pending', 'complete', 'ownership_conflict', 'device_id_conflict') NOT NULL DEFAULT 'pending',
+  device_id VARCHAR(128) NULL,
+  acl_ready BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (mqtt_username),
+  CONSTRAINT mqtt_device_setups_owner_user_id_fk
+    FOREIGN KEY (owner_user_id) REFERENCES mqtt_users(user_id) ON DELETE CASCADE
+);
